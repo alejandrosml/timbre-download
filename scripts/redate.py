@@ -1,11 +1,10 @@
 """Dates every entry of a zip or tar archive of the latest 20:07, Paris time
 (this evening's, or yesterday's before 20:07), keeping everything else:
 names and their order, contents, modes, a zip's comment (a source archive
-names its commit there). The files of a version show then no hour of the
-work that made them: git archive dates them of the commit, mcpb of the hour
-of packing, the maintainer's Mac of the build. Used by the Daily workflow,
-which GitHub starts at 20:07 or later, hours later at times: never a date
-to come.
+names its commit there), so that every entry of the archive carries the
+same date: git archive dates them of the commit, mcpb of the hour of packing,
+the Mac of the build. Used by the Daily workflow, which GitHub starts at
+20:07 or later, hours later at times: never a date to come.
 
 Usage: python3 -I scripts/redate.py zip|tar <in> <out>
 """

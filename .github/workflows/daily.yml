@@ -1,10 +1,14 @@
 # The only workflow of this repository, scheduled once a day, at 20:07,
 # Paris time. GitHub starts scheduled workflows late, often hours late (6 to
-# 9 hours in November 2026), and skips some: the hour of a run is GitHub's,
-# not the maintainer's, and the next day's run takes what a run did not do.
-# A run re-run by hand would start at the hour of the click: every job but
-# cleanup (which only removes this run's artifacts) refuses a run that
-# GitHub's schedule did not start, or a second attempt. Never re-run it.
+# 9 hours in November 2026), and skips some: the next day's run takes what a
+# run did not do. Nothing is published here from Monday to Friday between
+# 08:00 and 18:00, Paris time: on those days, no job starts anything public
+# between 07:00 and 18:00 (each checks the hour as it starts), so that what a
+# job does is done by 08:00 (finish, the longest that writes, has thirty
+# minutes). A run GitHub starts then does nothing, and the next one takes the
+# step. Never re-run a run: every job but cleanup (which only removes this
+# run's artifacts) refuses a run that GitHub's schedule did not start, or a
+# second attempt; the next day's run takes the step again.
 #
 # A version of Timbre is prepared as a draft release vX.Y.Z, in two steps,
 # and each day's run takes the step that is due:
@@ -57,6 +61,22 @@ env:
       echo "::error::Daily runs when GitHub's schedule starts it, once (this is attempt $GITHUB_RUN_ATTEMPT of a $GITHUB_EVENT_NAME run). Never re-run it by hand: the next day's run takes the step again."
       exit 1
     fi
+  # Monday (1) to Friday (5), 07:00 to 17:59, Paris time: closed. An hour
+  # that does not read stops the job, and so does an offset that is not
+  # Paris's (+0100 or +0200: without its time zone file, date gives UTC).
+  OPEN: |
+    PARIS="$(TZ=Europe/Paris date '+%u %H%M %z')"
+    case "$PARIS" in
+      [1-5]\ 0[7-9][0-5][0-9]\ +0[12]00 | [1-5]\ 1[0-7][0-5][0-9]\ +0[12]00) open=false ;;
+      [1-7]\ [0-1][0-9][0-5][0-9]\ +0[12]00 | [1-7]\ 2[0-3][0-5][0-9]\ +0[12]00) open=true ;;
+      *) echo "::error::the day and hour in Paris do not read: '$PARIS'"; exit 1 ;;
+    esac
+  STILL_OPEN: |
+    eval "$OPEN"
+    if [ "$open" != true ]; then
+      echo "::error::it is $PARIS (day of the week, hour, offset) in Paris: from Monday to Friday, no job of Daily starts anything public between 07:00 and 18:00. The next day's run takes the step again."
+      exit 1
+    fi
 
 jobs:
   plan:
@@ -67,6 +87,7 @@ jobs:
       actions: write # keeps this schedule alive
       contents: write # sees the draft (drafts are seen by writers only)
     outputs:
+      open: ${{ steps.open.outputs.open }}
       step: ${{ steps.plan.outputs.step }}
       tag: ${{ steps.plan.outputs.tag }}
       version: ${{ steps.plan.outputs.version }}
@@ -76,7 +97,16 @@ jobs:
     steps:
       - name: Started by the schedule, once
         run: eval "$ONCE"
+      - name: Not Monday to Friday 07:00-18:00
+        id: open
+        run: |
+          eval "$OPEN"
+          if [ "$open" != true ]; then
+            echo "::notice::It is $PARIS (day of the week, hour, offset) in Paris: from Monday to Friday, Daily starts nothing public between 07:00 and 18:00. The next day's run takes the step."
+          fi
+          echo "open=$open" >> "$GITHUB_OUTPUT"
       - name: Keep the schedule alive
+        if: steps.open.outputs.open == 'true'
         # GitHub turns a public repository's schedules off after 60 days
         # without activity; enabling the workflow again starts that count
         # over.
@@ -84,6 +114,7 @@ jobs:
           gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/daily.yml/enable" \
             || echo "::warning::could not keep the schedule alive"
       - name: The draft, if any
+        if: steps.open.outputs.open == 'true'
         id: plan
         run: |
           set -euo pipefail
@@ -139,8 +170,10 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       RELEASE_ID: ${{ needs.plan.outputs.release_id }}
     steps:
-      - name: Started by the schedule, once
-        run: eval "$ONCE"
+      - name: Started by the schedule, once, not Monday to Friday 07:00-18:00
+        run: |
+          eval "$ONCE"
+          eval "$STILL_OPEN"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -152,8 +185,10 @@ jobs:
         run: |
           set -euo pipefail
           # The artifacts of a run can be downloaded by anyone signed in to
-          # GitHub while they last: what is handed over carries no hour of
-          # the work (the build zip, the source and the app are dated of the
+          # GitHub while they last: what is handed over is dated of the
+          # latest 20:07, as the source archive and the package this run
+          # leaves in the draft are (the build zip, the source and the app
+          # are dated of the
           # commit and of the build).
           cd "$RUNNER_TEMP"
           unzip -q build.zip -d build
@@ -179,8 +214,10 @@ jobs:
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
-      - name: Started by the schedule, once
-        run: eval "$ONCE"
+      - name: Started by the schedule, once, not Monday to Friday 07:00-18:00
+        run: |
+          eval "$ONCE"
+          eval "$STILL_OPEN"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: build
@@ -210,8 +247,10 @@ jobs:
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
-      - name: Started by the schedule, once
-        run: eval "$ONCE"
+      - name: Started by the schedule, once, not Monday to Friday 07:00-18:00
+        run: |
+          eval "$ONCE"
+          eval "$STILL_OPEN"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -271,8 +310,10 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       RELEASE_ID: ${{ needs.plan.outputs.release_id }}
     steps:
-      - name: Started by the schedule, once
-        run: eval "$ONCE"
+      - name: Started by the schedule, once, not Monday to Friday 07:00-18:00
+        run: |
+          eval "$ONCE"
+          eval "$STILL_OPEN"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -368,8 +409,10 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       RELEASE_ID: ${{ needs.plan.outputs.release_id }}
     steps:
-      - name: Started by the schedule, once
-        run: eval "$ONCE"
+      - name: Started by the schedule, once, not Monday to Friday 07:00-18:00
+        run: |
+          eval "$ONCE"
+          eval "$STILL_OPEN"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -436,7 +479,7 @@ jobs:
   registry:
     name: Listed in the MCP Registry, the other versions hidden
     needs: [plan, finish]
-    if: always() && needs.plan.result == 'success' && (needs.finish.result == 'success' || needs.finish.result == 'skipped')
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.open == 'true' && (needs.finish.result == 'success' || needs.finish.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -450,8 +493,10 @@ jobs:
       PUBLISHER_URL: https://github.com/modelcontextprotocol/registry/releases/download/v1.8.9/mcp-publisher_linux_amd64.tar.gz
       PUBLISHER_SHA256: 4d527ca8f1ced0394c962dc925c2a4a4addef441cbefd62501c875e9481823a8
     steps:
-      - name: Started by the schedule, once
-        run: eval "$ONCE"
+      - name: Started by the schedule, once, not Monday to Friday 07:00-18:00
+        run: |
+          eval "$ONCE"
+          eval "$STILL_OPEN"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -563,8 +608,10 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Started by the schedule, once
-        run: eval "$ONCE"
+      - name: Started by the schedule, once, not Monday to Friday 07:00-18:00
+        run: |
+          eval "$ONCE"
+          eval "$STILL_OPEN"
       - name: Remove the earlier releases
         run: |
           set -euo pipefail
