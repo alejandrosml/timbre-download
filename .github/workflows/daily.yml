@@ -6,11 +6,13 @@
 # between 07:00 and 18:00 (each checks the hour as it starts), so that what a
 # job does is done by 08:00 (finish, the longest that writes, has thirty
 # minutes). A run GitHub starts then does nothing, and the next one takes the
-# step. On Saturdays and Sundays, Paris time, it may also be started by hand
-# (Actions → Daily → Run workflow). Never re-run a run: every job but
-# cleanup (which only removes this run's artifacts) refuses a run that
-# neither GitHub's schedule nor such a start began, or a second attempt; the
-# next day's run takes the step again.
+# step. It may also be started by hand (Actions → Daily → Run workflow) at
+# the hours its jobs may start something public: from Monday to Friday
+# before 07:00 or from 18:00, and at any hour on Saturdays and Sundays,
+# Paris time. Never re-run a run: every job but cleanup (which only removes
+# this run's artifacts) refuses a run that neither GitHub's schedule nor such
+# a start began, or a second attempt; the next day's run takes the step
+# again.
 #
 # A version of Timbre is prepared as a draft release vX.Y.Z, in two steps,
 # and each day's run takes the step that is due:
@@ -62,18 +64,20 @@ env:
   ONCE: |
     case "$GITHUB_EVENT_NAME" in schedule | workflow_dispatch) ;; *) false ;; esac \
       && [ "$GITHUB_RUN_ATTEMPT" = 1 ] || {
-      echo "::error::Daily runs when GitHub's schedule starts it, or when started by hand on a Saturday or a Sunday, once (this is attempt $GITHUB_RUN_ATTEMPT of a $GITHUB_EVENT_NAME run). Never re-run it: the next day's run takes the step again."
+      echo "::error::Daily runs when GitHub's schedule starts it, or when started by hand outside Monday to Friday 07:00-18:00, Paris time, once (this is attempt $GITHUB_RUN_ATTEMPT of a $GITHUB_EVENT_NAME run). Never re-run it: the next day's run takes the step again."
       exit 1
     }
-  # Started by hand: on a Saturday (6) or a Sunday (7), Paris time, only.
-  # The first job checks it; the others need it, and still check the hour.
-  WEEK_END: |
+  # Started by hand: only at the hours the jobs may start something public
+  # (OPEN, below): from Monday to Friday before 07:00 or from 18:00, and on
+  # Saturdays and Sundays, Paris time. The first job checks it; the others
+  # need it, and still check the hour.
+  BY_HAND: |
     if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-      DAY="$(TZ=Europe/Paris date '+%u %z')"
-      case "$DAY" in
-        [67]\ +0[12]00) ;;
-        *) echo "::error::Daily is started by hand on Saturdays and Sundays only, Paris time (it is '$DAY': day of the week, offset)."; exit 1 ;;
-      esac
+      eval "$OPEN"
+      if [ "$open" != true ]; then
+        echo "::error::Daily is started by hand from Monday to Friday before 07:00 or from 18:00, and at any hour on Saturdays and Sundays, Paris time (it is '$PARIS': day of the week, hour, offset)."
+        exit 1
+      fi
     fi
   # Monday (1) to Friday (5), 07:00 to 17:59, Paris time: closed. An hour
   # that does not read stops the job, and so does an offset that is not
@@ -109,10 +113,10 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Started by the schedule, or by hand at the week-end, once
+      - name: Started by the schedule, or by hand outside Monday to Friday 07:00-18:00, once
         run: |
           eval "$ONCE"
-          eval "$WEEK_END"
+          eval "$BY_HAND"
       - name: Not Monday to Friday 07:00-18:00
         id: open
         run: |
