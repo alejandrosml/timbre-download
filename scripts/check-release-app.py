@@ -3,16 +3,17 @@
 
 Usage: python3 -I scripts/check-release-app.py <version X.Y.Z> <Timbre-X.Y.Z.zip | timbre-X.Y.Z.mcpb>...
 
-An installed Timbre updates itself from the page (`src/updates.rs`). It takes
-`Timbre-X.Y.Z.zip` only if the app inside is Timbre, of that version, signed
-with a Developer ID of the same Apple team as itself, and notarized;
-otherwise it leaves the file aside, tries again the next day, and nobody is
-told. The Release workflow's dry run signs the app ad hoc, and the package
-in its `timbre-dry-run` artifact has the very name a release's has:
-published by mistake, an app signed ad hoc would stop every update without
-a sign. So the files of a release are not made
-(`scripts/package-extras.sh`), and the page is not built
-(`scripts/build-site.py`), unless this check passes.
+Release builds the app with an ad hoc signature. Daily first packs that
+app in the draft as `timbre-X.Y.Z.mcpb`, the same name the published
+package will have. This check rejects that first package both when Daily
+makes the release files (`scripts/package-extras.sh`) and when Page builds
+the site (`scripts/build-site.py`).
+
+The standalone app downloads `Timbre-X.Y.Z.zip` for updates (`src/updates.rs`).
+It accepts only the expected version of Timbre, notarized and signed with
+a Developer ID from its own Apple team. If the ZIP contained the ad hoc
+build, Timbre would reject it and log the installation failure. `mail_status`
+would still list the newer version as available.
 
 It refuses a Timbre.app:
 - without a stapled notarization ticket, or with one that is not for this
@@ -22,13 +23,15 @@ It refuses a Timbre.app:
   certificate;
 - whose identifier, in the signature or in Info.plist, is not Timbre's;
 - whose version is not the one expected;
-- that does not hold both x86_64 and arm64.
+- that is not arm64 targeting macOS 26.0. Only the 0.8.5 bridge targets
+  12.0. The two published 0.8.4 archives are pinned by digest.
 
 This is a guard against publishing the wrong file, NOT a cryptographic
 verification: it reads what the signature says and verifies none of it, so
 a file made to deceive it would pass. The real verification is the one the
 installed Timbre makes on the Mac, with `codesign` and `spctl`. This check
-needs nothing but Python and also runs on Linux, where the page is built.
+needs only Python. It runs on macOS when Page builds the site and on both
+macOS and Linux in Daily.
 A file that is not ours may be given to it: what it reads, unpacks and
 writes out is bounded by the sizes below (with every one of them reached at
 once: about 180 MB of memory and a second, which the tests measure), and a
@@ -51,7 +54,11 @@ BUNDLE_ID = "io.github.alejandrosml.timbre"
 # the team that signed it: a release signed by another team updates no one.
 TEAM = "4FQA525DB9"
 CPUS = {0x01000007: "x86_64", 0x0100000C: "arm64"}
-NEEDED = {"x86_64", "arm64"}
+NEEDED = {"arm64"}
+PUBLISHED_084 = {
+    ".mcpb": "05f0c9915b3957f701ed83234a76bb385d4d7a9dccd91e30b3648347eba8699e",
+    ".zip": "c254989db14a96f7b1c23de46cba71d64e758df0fe115bcd3487304ba965e103",
+}
 
 MAX_ARCHIVE = 300_000_000  # an installed Timbre downloads no more (src/updates.rs)
 MAX_DIRECTORY = 1 << 20  # the archive's list of files; Timbre's is about 1 KB
@@ -157,6 +164,39 @@ def slices(exe: bytearray) -> list:
             raise Refused("Contents/MacOS/timbre: an architecture runs past the end of the file (truncated?)")
         found.append((CPUS.get(cpu, f"CPU type {cpu:#x}"), cpu, view[offset : offset + size]))
     return found
+
+
+def minimum(version):
+    """The last updater without an OS check must receive only the bridge."""
+    return 12 if version == "0.8.5" else 26
+
+
+def platform(exe, info=None, version=None):
+    """Release, preflight and packaging share the very same platform check."""
+    target = minimum(version)
+    if info is not None and info.get("LSMinimumSystemVersion") != f"{target}.0":
+        raise Refused(f"Info.plist must require macOS {target}.0")
+    if len(exe) < 32 or struct.unpack_from("<II", exe) != (0xFEEDFACF, 0x0100000C):
+        raise Refused("expected one native arm64 executable for Apple Silicon")
+    subtype, kind, count, size = struct.unpack_from("<4I", exe, 8)
+    if subtype != 0 or kind != 2 or count > 1024 or size > len(exe) - 32:
+        raise Refused("invalid arm64 Mach-O executable")
+    at, end, targets = 32, 32 + size, []
+    for _ in range(count):
+        if at + 8 > end:
+            raise Refused("short Mach-O load command")
+        command, length = struct.unpack_from("<II", exe, at)
+        if length < 8 or length % 8 or length > end - at:
+            raise Refused("invalid Mach-O load command size")
+        if command == 0x32:  # LC_BUILD_VERSION
+            if length < 24 or 24 + 8 * struct.unpack_from("<I", exe, at + 20)[0] != length:
+                raise Refused("invalid LC_BUILD_VERSION")
+            targets.append(struct.unpack_from("<II", exe, at + 8))
+        elif command in (0x24, 0x25, 0x2F, 0x30):
+            raise Refused("unexpected legacy deployment target")
+        at += length
+    if at != end or targets != [(1, target << 16)]:
+        raise Refused(f"expected a single macOS {target}.0 deployment target")
 
 
 def code_signature(cpu: int, mach: memoryview):
@@ -308,15 +348,23 @@ def check(path: str, version: str) -> str:
         problems.extend(e.args)
         found = []
     archs = {arch for arch, _, _ in found}
-    if found and not NEEDED <= archs:
-        problems.append(f"built for {', '.join(sorted(archs))} only: a release needs both x86_64 and arm64")
     for arch, cpu, mach in found:
         problems.extend(slice_problems(arch, cpu, mach, ticket))
     if problems:
         raise Refused(*problems)
+    if version == "0.8.4":
+        # Page also checks the current release before the next one exists.
+        with open(path, "rb") as f:
+            digest = hashlib.sha256()
+            for block in iter(lambda: f.read(1 << 20), b""):
+                digest.update(block)
+        if digest.hexdigest() != PUBLISHED_084[kind]:
+            raise Refused("not the published 0.8.4 archive")
+    else:
+        platform(exe, plist, version)
     return (
         f"Timbre {version}, signed with a Developer ID (team {TEAM}), "
-        f"ticket stapled, universal ({', '.join(sorted(archs))})"
+        f"ticket stapled ({', '.join(sorted(archs))})"
     )
 
 
@@ -338,8 +386,8 @@ def main() -> None:
             print(f"{path}: refused: cannot be read as a release file ({reason})", file=sys.stderr)
     if refused:
         print(
-            "A release holds the files scripts/package-extras.sh makes from the package "
-            "Timbre Signer signed, never the package of the timbre-dry-run artifact (RELEASING.md).",
+            "Use scripts/package-extras.sh with timbre-X.Y.Z-signed.mcpb from Timbre Signer. "
+            "The first package Daily leaves in the draft has an ad hoc signature (RELEASING.md).",
             file=sys.stderr,
         )
         sys.exit(1)

@@ -1,60 +1,48 @@
 #!/usr/bin/env python3
-"""Check that Timbre's executable runs on both kinds of Mac (Intel and Apple Silicon).
+"""Check the arm64 architecture and minimum macOS of a Timbre build.
 
-Usage: python3 -I scripts/check-universal.py <timbre executable | Timbre.app | .mcpb | .zip>...
-
-0.7.3 was published for Apple Silicon only and could not start on an Intel
-Mac: nothing is packaged or published without this check.
+Keep the historical filename for the existing build and Daily workflows.
+Usage: python3 -I scripts/check-universal.py <executable | Timbre.app | signed .mcpb | signed .zip>...
 """
-import os
-import struct
+from pathlib import Path
+import plistlib
+import re
+import runpy
 import sys
-import zipfile
 
-NAMES = {0x01000007: "x86_64", 0x0100000C: "arm64"}
-NEEDED = {"x86_64", "arm64"}
+CHECK = runpy.run_path(str(Path(__file__).with_name("check-release-app.py")))
 
 
-def archs(head: bytes) -> set[str]:
-    """The architectures a Mach-O file holds, from its first bytes."""
-    if head[:4] == b"\xca\xfe\xba\xbe":  # several, big-endian
-        (count,) = struct.unpack(">I", head[4:8])
-        return {
-            NAMES.get(struct.unpack(">I", head[8 + 20 * i : 12 + 20 * i])[0], "other")
-            for i in range(min(count, 16))
-        }
-    if head[:4] == b"\xcf\xfa\xed\xfe":  # one, 64-bit, little-endian
-        return {NAMES.get(struct.unpack("<I", head[4:8])[0], "other")}
-    return set()
-
-
-def executable(path: str) -> bytes:
-    """The first bytes of Timbre's executable, wherever `path` holds it."""
-    if os.path.isdir(path):
-        path = os.path.join(path, "Contents", "MacOS", "timbre")
-    if zipfile.is_zipfile(path):
-        with zipfile.ZipFile(path) as z:
-            inside = [n for n in z.namelist() if n.endswith("Timbre.app/Contents/MacOS/timbre")]
-            if len(inside) != 1:
-                sys.exit(f"{path}: no Timbre.app inside")
-            with z.open(inside[0]) as f:
-                return f.read(4096)
-    with open(path, "rb") as f:
-        return f.read(4096)
-
-
-def main() -> None:
-    if len(sys.argv) < 2:
-        sys.exit(__doc__)
-    for path in sys.argv[1:]:
-        found = archs(executable(path))
-        if not NEEDED <= found:
-            sys.exit(
-                f"{path}: built for {', '.join(sorted(found)) or 'no Mac'} only; "
-                "a release needs both x86_64 and arm64 (see RELEASING.md)"
-            )
-        print(f"{path}: universal ({', '.join(sorted(found))})")
+def check(path):
+    if path.suffix in (".mcpb", ".zip"):
+        match = re.fullmatch(r"[tT]imbre-([0-9]+\.[0-9]+\.[0-9]+)\.(?:mcpb|zip)", path.name)
+        if not match:
+            sys.exit(f"{path}: expected a named release archive")
+        return CHECK["check"](path, match[1])
+    info = None
+    version = None
+    if path.is_dir():
+        info = plistlib.loads((path / "Contents" / "Info.plist").read_bytes())
+        if not isinstance(info, dict):
+            sys.exit("invalid Info.plist")
+        version = info.get("CFBundleShortVersionString")
+        if not version or version != info.get("CFBundleVersion"):
+            sys.exit("inconsistent app version")
+        path = path / "Contents" / "MacOS" / "timbre"
+    else:
+        # Bare executable in CI. The public check always has a bundle.
+        version = plistlib.loads((Path(__file__).resolve().parents[1] / "Info.plist").read_bytes())["CFBundleVersion"]
+    with path.open("rb") as f:
+        # Only the Mach-O header and load commands are inspected.
+        CHECK["platform"](f.read(1 << 20), info, version)
+    return f"Apple Silicon (arm64), macOS {CHECK['minimum'](version)}.0"
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    for argument in sys.argv[1:]:
+        try:
+            print(f"{argument}: {check(Path(argument))}")
+        except Exception as error:
+            sys.exit(f"{argument}: refused: {error}")

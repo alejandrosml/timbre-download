@@ -75,7 +75,7 @@ env:
     if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
       eval "$OPEN"
       if [ "$open" != true ]; then
-        echo "::error::Daily is started by hand from Monday to Friday before 07:00 or from 18:00, and at any hour on Saturdays and Sundays, Paris time (it is '$PARIS': day of the week, hour, offset)."
+        echo "::error::On weekdays, you can start Daily by hand only before 07:00 or from 18:00, Paris time. On weekends, you can start it at any hour. Paris time now is '$PARIS' (day of the week, hour, offset)."
         exit 1
       fi
     fi
@@ -228,7 +228,7 @@ jobs:
     name: Clean-Mac tests of the version's source
     needs: [plan, fetch]
     if: needs.plan.outputs.step == 'pack'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     permissions: {} # cargo runs build scripts: no token that can do anything
     env:
@@ -413,15 +413,25 @@ jobs:
           for id in $ids; do
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
           done
-          left="$(gh api "$api" --jq .total_count)"
-          [ "$left" = 0 ] || { echo "::error::$left artifacts left: they stay downloadable a day"; exit 1; }
+          # GitHub can still count an artifact it just removed. Give the
+          # count up to two minutes to catch up, without repeating a DELETE.
+          for delay in 0 2 4 8 16 30 60; do
+            sleep "$delay"
+            left="$(gh api "$api" --jq .total_count)"
+            [[ "$left" =~ ^[0-9]+$ ]] || { echo "::error::Could not read the artifact count."; exit 1; }
+            if [ "$left" = 0 ]; then break; fi
+          done
+          if [ "$left" != 0 ]; then
+            echo "::error::GitHub still lists artifacts for this run ($left remaining). They may stay downloadable for a day."
+            exit 1
+          fi
           echo "No artifact left."
 
   finish:
     name: The release's files, then publish
     needs: plan
     if: needs.plan.outputs.step == 'finish'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     permissions:
       contents: write # the draft's files, and publishing it
@@ -459,7 +469,7 @@ jobs:
           grep -q "MIT License" "timbre-$VERSION/LICENSE" || { echo "::error::the source has no MIT licence"; exit 1; }
           grep -qx "version = \"$VERSION\"" "timbre-$VERSION/Cargo.toml" || { echo "::error::the source is not that of $VERSION"; exit 1; }
           # The source's own tool: nothing is made unless Timbre.app is the
-          # one signed with Timbre's Developer ID, notarized and universal
+          # one signed with Timbre's Developer ID, notarized for Apple Silicon
           # (codesign and spctl too, on this Mac).
           "timbre-$VERSION/scripts/package-extras.sh" "$RUNNER_TEMP/timbre-$VERSION-signed.mcpb" "$RUNNER_TEMP/out"
           ls -l out
